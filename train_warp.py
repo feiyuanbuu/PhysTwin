@@ -44,6 +44,7 @@ if __name__ == "__main__":
     base_dir = f"experiments/{case_name}"
 
     # Read the first-satage optimized parameters
+    # 读取第一阶段，零阶优化后的参数
     optimal_path = f"experiments_optimization/{case_name}/optimal_params.pkl"
     assert os.path.exists(
         optimal_path
@@ -64,10 +65,13 @@ if __name__ == "__main__":
     cfg.WH = data["WH"]
     cfg.overlay_path = f"{base_path}/{case_name}/color"
 
+    # 打开log文件
     logger.set_log_file(path=base_dir, name="inv_phy_log")
+    # 创建InvPhyTrainerWarp类的对象trainer
     trainer = InvPhyTrainerWarp(
         data_path=f"{base_path}/{case_name}/final_data.pkl",
         base_dir=base_dir,
         train_frame=train_frame,
     )
+    # 运行train函数
     trainer.train()

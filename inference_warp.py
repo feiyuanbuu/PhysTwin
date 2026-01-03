@@ -35,8 +35,10 @@ if __name__ == "__main__":
 
     if "cloth" in case_name or "package" in case_name:
         cfg.load_from_yaml("configs/cloth.yaml")
+        # cfg.load_from_yaml("configs/cloth_test.yaml")
     else:
         cfg.load_from_yaml("configs/real.yaml")
+        # cfg.load_from_yaml("configs/real_test.yaml")
 
     logger.info(f"[DATA TYPE]: {cfg.data_type}")
 
@@ -64,6 +66,7 @@ if __name__ == "__main__":
     cfg.WH = data["WH"]
     cfg.overlay_path = f"{base_path}/{case_name}/color"
 
+    cfg.use_graph = False
     logger.set_log_file(path=base_dir, name="inference_log")
     trainer = InvPhyTrainerWarp(
         data_path=f"{base_path}/{case_name}/final_data.pkl",

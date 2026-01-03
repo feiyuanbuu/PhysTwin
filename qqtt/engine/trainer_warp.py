@@ -37,12 +37,13 @@ from gaussian_splatting.rotation_utils import quaternion_multiply, matrix_to_qua
 
 from sklearn.cluster import KMeans
 import copy
-import time
 import threading
 import time
+import nvtx
 
 
 class InvPhyTrainerWarp:
+# 初始化
     def __init__(
         self,
         data_path,
@@ -150,7 +151,9 @@ class InvPhyTrainerWarp:
             self_collision=cfg.self_collision,
         )
 
-        if not pure_inference_mode:
+        if not pure_inference_mode: # 如果不是纯推理模式
+            # 把wp核中spring_Y刚度，地面碰撞弹性系数，
+            # 地面碰撞摩擦系数，物体碰撞弹性系数，物体碰撞弹性系数，物体碰撞摩擦系数等参数输入Adam优化器
             self.optimizer = torch.optim.Adam(
                 [
                     wp.to_torch(self.simulator.wp_spring_Y),
@@ -180,51 +183,61 @@ class InvPhyTrainerWarp:
             if not os.path.exists(f"{cfg.base_dir}/train"):
                 # Create directory if it doesn't exist
                 os.makedirs(f"{cfg.base_dir}/train")
-
+# 初始化开始(物体点之间的弹簧连接)
     def _init_start(
         self,
-        object_points,
-        controller_points,
-        object_radius=0.02,
-        object_max_neighbours=30,
-        controller_radius=0.04,
-        controller_max_neighbours=50,
+        object_points, # 物体点
+        controller_points, # 控制点
+        object_radius=0.02, # 物体点半径
+        object_max_neighbours=30, # 物体点最大半径
+        controller_radius=0.04, # 控制点半径
+        controller_max_neighbours=50, # 控制点的最大邻居数量
         mask=None,
     ):
-        object_points = object_points.cpu().numpy()
-        if controller_points is not None:
-            controller_points = controller_points.cpu().numpy()
-        if mask is None:
+        object_points = object_points.cpu().numpy() # 物体点数组转换CPU和Numpy格式
+        if controller_points is not None: # 如果控制点不是非空
+            controller_points = controller_points.cpu().numpy() # 控制点转换成CPU和Numpy
+        if mask is None: # 掩码是None(没有掩码，单物体模式)
+            # 创建一个空的Open3D点云对象，用于存储3D点集
             object_pcd = o3d.geometry.PointCloud()
+            # 将NumPy数组 object_points（形状需为 [N, 3]）转换为Open3D内部支持的3D向量格式
             object_pcd.points = o3d.utility.Vector3dVector(object_points)
+            # 基于点云构建FLANN（Fast Library for Approximate Nearest Neighbors）加速的KD树。
             pcd_tree = o3d.geometry.KDTreeFlann(object_pcd)
 
             # Connect the springs of the objects first
+            # 内部的弹簧连接
+            # 
             points = np.asarray(object_pcd.points)
+            # 记录已连接的弹簧
             spring_flags = np.zeros((len(points), len(points)))
-            springs = []
-            rest_lengths = []
+            springs = [] # 弹簧端点连接的数组
+            rest_lengths = [] # 弹簧原长数组
             for i in range(len(points)):
+                # 用KD树搜索最近的点(最多50个邻居，物体半径是object_radius)
                 [k, idx, _] = pcd_tree.search_hybrid_vector_3d(
                     points[i], object_radius, object_max_neighbours
                 )
-                idx = idx[1:]
-                for j in idx:
-                    rest_length = np.linalg.norm(points[i] - points[j])
+                idx = idx[1:] # id为搜索出来的点
+                for j in idx: # 对于每一个搜索出来的点
+                    rest_length = np.linalg.norm(points[i] - points[j]) # 原长为两个点之间的距离
                     if (
-                        spring_flags[i, j] == 0
+                        spring_flags[i, j] == 0   # 如果spring_flags[i,j]=spring_flags[j,i]==0,且原长大于1*e^-4
                         and spring_flags[j, i] == 0
                         and rest_length > 1e-4
                     ):
-                        spring_flags[i, j] = 1
-                        spring_flags[j, i] = 1
-                        springs.append([i, j])
-                        rest_lengths.append(np.linalg.norm(points[i] - points[j]))
-
+                        spring_flags[i, j] = 1 # 则是否连接弹簧的标志spring_flags[i,j]=1
+                        spring_flags[j, i] = 1 # 则是否连接弹簧的标志spring_flags[j,i]=1
+                        springs.append([i, j]) # 把[i,j]点对添加到springs里面
+                        rest_lengths.append(np.linalg.norm(points[i] - points[j])) # 当前弹簧原长长度添加到rest_lengths数组上
+            
+            # num_object_springs是springs的长度
             num_object_springs = len(springs)
 
-            if controller_points is not None:
+            if controller_points is not None: # 如果控制点不是非空
                 # Connect the springs between the controller points and the object points
+                # 连接控制点和物体点间的弹簧
+                # 控制点数量=ponits的长度
                 num_object_points = len(points)
                 points = np.concatenate([points, controller_points], axis=0)
                 for i in range(len(controller_points)):
@@ -249,7 +262,7 @@ class InvPhyTrainerWarp:
                 torch.tensor(masses, dtype=torch.float32, device=cfg.device),
                 num_object_springs,
             )
-        else:
+        else: # 多物体模式
             mask = mask.cpu().numpy()
             # Get the unique value in masks
             unique_values = np.unique(mask)
@@ -301,7 +314,7 @@ class InvPhyTrainerWarp:
                 torch.tensor(masses, dtype=torch.float32, device=cfg.device),
                 num_object_springs,
             )
-
+# 训练
     def train(self, start_epoch=-1):
         # Render the initial visualization
         video_path = f"{cfg.base_dir}/train/init.mp4"
@@ -429,6 +442,7 @@ class InvPhyTrainerWarp:
                     ),
                     "optimizer_state_dict": self.optimizer.state_dict(),
                 }
+
                 if best_loss == None or total_loss < best_loss:
                     # Remove old best model file if it exists
                     if best_loss is not None:
@@ -453,9 +467,14 @@ class InvPhyTrainerWarp:
                 logger.info(
                     f"[Visualize]: Visualize the simulation at iteration {i} and save the model"
                 )
+                # # Lemon修改
+                # logger.info(
+                #     f"弹簧数量{self.simulator.n_springs},所有点的数量{self.simulator.n_vertices}"
+                    
+                # )
 
         wandb.finish()
-
+# 测试
     def test(self, model_path=None):
         if model_path is not None:
             # Load the model
@@ -473,6 +492,7 @@ class InvPhyTrainerWarp:
                 len(spring_Y) == self.simulator.n_springs
             ), "Check if the loaded checkpoint match the config file to connect the springs"
 
+            # 复制好参数
             self.simulator.set_spring_Y(torch.log(spring_Y).detach().clone())
             self.simulator.set_collide(
                 collide_elas.detach().clone(), collide_fric.detach().clone()
@@ -481,10 +501,20 @@ class InvPhyTrainerWarp:
                 collide_object_elas.detach().clone(),
                 collide_object_fric.detach().clone(),
             )
-
+        # print(spring_Y.shape)
         # Render the initial visualization
+        # 复制好参数，直接可视化模拟器
         video_path = f"{cfg.base_dir}/inference.mp4"
         save_path = f"{cfg.base_dir}/inference.pkl"
+        
+        # 调整子步到100
+        # video_path = f"{cfg.base_dir}/inference_test.mp4"
+        # save_path = f"{cfg.base_dir}/inference_test.pkl"
+        
+        # # 调整子步骤到100+step里面去掉地面碰撞
+        # video_path = f"{cfg.base_dir}/inference_test_1.mp4"
+        # save_path = f"{cfg.base_dir}/inference_test_1.pkl"
+
         self.visualize_sim(
             save_only=True,
             video_path=video_path,
@@ -504,18 +534,26 @@ class InvPhyTrainerWarp:
         vertices = [
             wp.to_torch(self.simulator.wp_states[0].wp_x, requires_grad=False).cpu()
         ]
-
+        # import time
         with wp.ScopedTimer("simulate"):
             for i in tqdm(range(1, frame_len)):
+                
+ 
                 if cfg.data_type == "real":
                     self.simulator.set_controller_target(i, pure_inference=True)
+
+
                 if self.simulator.object_collision_flag:
                     self.simulator.update_collision_graph()
+    
 
                 if cfg.use_graph:
                     wp.capture_launch(self.simulator.forward_graph)
                 else:
+
                     self.simulator.step()
+                    print("step")
+
                 x = wp.to_torch(self.simulator.wp_states[-1].wp_x, requires_grad=False)
                 vertices.append(x.cpu())
                 # Set the intial state for the next step
@@ -733,7 +771,7 @@ class InvPhyTrainerWarp:
         )
         return rotated
 
-    def _overlay_arrow(self, background, arrow, position, key, filled=True):
+    def _overlay_arrow(self, background, arrow, position, key, filled=True): 
         x, y = position
 
         if filled:
@@ -935,11 +973,12 @@ class InvPhyTrainerWarp:
         min_dist_per_ctrl_pts, min_indices = torch.min(dist_matrix, dim=1)
         min_idx = min_indices[torch.argmin(min_dist_per_ctrl_pts)]
         return self.structure_points[min_idx].unsqueeze(0)
-
+# 交互环境
     def interactive_playground(
         self, model_path, gs_path, n_ctrl_parts=1, inv_ctrl=False
     ):
         # Load the model
+        # 复制模型参数
         logger.info(f"Load model from {model_path}")
         checkpoint = torch.load(model_path, map_location=cfg.device)
 
@@ -990,6 +1029,7 @@ class InvPhyTrainerWarp:
         gaussians.isotropic = True
         current_pos = gaussians.get_xyz
         current_rot = gaussians.get_rotation
+        
         use_white_background = True  # set to True for white background
         bg_color = [1, 1, 1] if use_white_background else [0, 0, 0]
         background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
@@ -1124,6 +1164,7 @@ class InvPhyTrainerWarp:
             "total": [],
             "knn_weights": [],
             "motion_interp": [],
+            "step_time":[]
         }
 
         # Number of frames to average over for stats
@@ -1131,6 +1172,8 @@ class InvPhyTrainerWarp:
         frame_count = 0
 
         ############## End Temporary timer ##############
+        TIME = time.time()
+        current_time = 0
 
         while True:
 
@@ -1139,11 +1182,26 @@ class InvPhyTrainerWarp:
             # 1. Simulator step
 
             sim_timer.start()
-
+            # 走一大步，得到最后一个子步的位置x
             self.simulator.set_controller_interactive(prev_target, current_target)
             if self.simulator.object_collision_flag:
                 self.simulator.update_collision_graph()
-            wp.capture_launch(self.simulator.forward_graph)
+            # wp.capture_launch(self.simulator.forward_graph)
+
+
+            wp.synchronize()
+            start_step_time= time.perf_counter()
+            # wp.capture_launch(self.simulator.forward_graph)
+            # with nvtx.annotate("STEP",color="blue"):
+            self.simulator.step_infre() 
+
+            wp.synchronize()
+            end_step_time=time.perf_counter()
+            
+            step_time = end_step_time- start_step_time
+            component_times["step_time"].append(step_time)
+
+
             x = wp.to_torch(self.simulator.wp_states[-1].wp_x, requires_grad=False)
             # Set the intial state for the next step
             self.simulator.set_init_state(
@@ -1159,7 +1217,7 @@ class InvPhyTrainerWarp:
             # 2. Frame initialization and setup
 
             frame_timer.start()
-
+            # 背景设置
             frame = overlay.clone()
 
             frame_setup_time = (
@@ -1260,6 +1318,7 @@ class InvPhyTrainerWarp:
                         xyz=current_pos,
                         quat=current_rot,
                     )
+                    # print(current_rot)
 
                     # update gaussians with the new positions and rotations
                     gaussians._xyz = current_pos
@@ -1332,12 +1391,20 @@ class InvPhyTrainerWarp:
                     "full_motion_interpolation",
                     "knn_weights",
                     "motion_interp",
+                    "step_time"
                 ]:
                     avg_time = np.mean(component_times[key])
                     percentage = (avg_time / total_avg) * 100
                     print(
                         f"{key.capitalize()}: {avg_time*1000:.2f} ms ({percentage:.1f}%)"
                     )
+
+
+            
+            current_time = time.time()
+            time_difference = current_time - TIME
+
+
 
         listener.stop()
 

@@ -211,6 +211,7 @@ class OptimizerCMA:
         init_controller_max_neighbours = self.normalize(
             cfg.controller_max_neighbours, 10, 80
         )
+        # 把cfg里面的参数归一化(放到一定的范围)
         init_collide_elas = cfg.collide_elas
         init_collide_fric = self.normalize(cfg.collide_fric, 0, 2)
         init_collide_object_elas = cfg.collide_object_elas
@@ -219,6 +220,7 @@ class OptimizerCMA:
         init_drag_damping = self.normalize(cfg.drag_damping, 0, 20)
         init_dashpot_damping = self.normalize(cfg.dashpot_damping, 0, 200)
 
+        # 用归一化以后的参数对x_init进行初始化
         x_init = [
             init_global_spring_Y,
             init_object_radius,
@@ -237,11 +239,14 @@ class OptimizerCMA:
         self.error_func(
             x_init, visualize=True, video_path=f"{cfg.base_dir}/optimizeCMA/init.mp4"
         )
-
+        # 使用最后的CMAES进行优化
         std = 1 / 6
+        # 使用CMAE算法进行优化
         es = cma.CMAEvolutionStrategy(x_init, std, {"bounds": [0.0, 1.0], "seed": 42})
+        # 以self.error_func为优化目标，最大迭代次数为100次
         es.optimize(self.error_func, iterations=max_iter)
 
+        # 得到优化结果
         # Get the results
         res = es.result
         optimal_x = np.array(res[0]).astype(np.float32)
@@ -262,7 +267,9 @@ class OptimizerCMA:
         final_collision_dist = self.denormalize(optimal_x[9], 0.01, 0.05)
         final_drag_damping = self.denormalize(optimal_x[10], 0, 20)
         final_dashpot_damping = self.denormalize(optimal_x[11], 0, 200)
+        
 
+        # 这里的optmal_x是一系列参数
         self.error_func(
             optimal_x,
             visualize=True,
@@ -288,6 +295,8 @@ class OptimizerCMA:
             pickle.dump(optimal_results, f)
 
     def error_func(self, parameters, visualize=False, video_path=None):
+
+
         global_spring_Y = self.denormalize(
             parameters[0], cfg.spring_Y_min, cfg.spring_Y_max
         )
@@ -304,6 +313,7 @@ class OptimizerCMA:
         dashpot_damping = self.denormalize(parameters[11], 0, 200)
 
         # Initialize the vertices, springs, rest lengths and masses
+        # 首帧控制点设置
         if self.controller_points is None:
             firt_frame_controller_points = None
         else:
@@ -360,6 +370,7 @@ class OptimizerCMA:
         )
 
         if visualize == True:
+            # 把第一帧的位置值放到vertices里面去
             vertices = [
                 wp.to_torch(self.simulator.wp_states[0].wp_x, requires_grad=False).cpu()
             ]
@@ -375,10 +386,12 @@ class OptimizerCMA:
             max_frame = self.dataset.frame_len
 
         for j in range(1, max_frame):
+            # 设置当前帧的控制点目标
             self.simulator.set_controller_target(j)
             if self.simulator.object_collision_flag:
                 self.simulator.update_collision_graph()
-
+            
+            # use_graph在干什么？
             if cfg.use_graph:
                 wp.capture_launch(self.simulator.graph)
             else:
@@ -392,8 +405,9 @@ class OptimizerCMA:
                         self.simulator.calculate_simple_loss()
 
             if visualize == True:
+                # 把当前时间步的最后一个子步的位置赋给x
                 x = wp.to_torch(self.simulator.wp_states[-1].wp_x, requires_grad=False)
-                vertices.append(x.cpu())
+                vertices.append(x.cpu()) # 把当前帧j的顶点位置放到vertives矩阵中
 
             if cfg.data_type == "real":
                 if wp.to_torch(self.simulator.acc_count, requires_grad=False)[0] == 0:
@@ -407,15 +421,18 @@ class OptimizerCMA:
 
             self.simulator.clear_loss()
             # Set the intial state for the next step
+            # 对下一个时间步设置初始状态
             self.simulator.set_init_state(
                 self.simulator.wp_states[-1].wp_x,
                 self.simulator.wp_states[-1].wp_v,
             )
 
         total_loss /= cfg.train_frame - 1
-
+        
+        # 最终vertices保存的是每一帧的顶点位置
         if visualize == True:
             vertices = torch.stack(vertices, dim=0)
+            # 用vertices矩阵可视化
             visualize_pc(
                 vertices[:, : self.num_all_points, :],
                 self.object_colors,
